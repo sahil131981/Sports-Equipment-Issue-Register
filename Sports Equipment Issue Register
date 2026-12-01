@@ -1,0 +1,274 @@
+#include <iostream>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+#include <map>
+#include <ctime>
+#include <iomanip>
+#include <stdexcept>
+using namespace std;
+static const string ISSUE_FILE  = "issue.txt";
+static const string RETURN_FILE = "return.txt";
+class RegisterException : public runtime_error {
+public:
+    explicit RegisterException(const string& msg) : runtime_error(msg) {}
+};
+class InsufficientStockException : public RegisterException {
+public:
+    InsufficientStockException(const string& item, int requested, int available)
+        : RegisterException("Cannot issue " + to_string(requested) + " x " + item +
+                            ". Only " + to_string(available) + " available.") {}
+};
+class InvalidReturnException : public RegisterException {
+public:
+    explicit InvalidReturnException(const string& msg) : RegisterException(msg) {}
+};
+class Equipment {
+    string name;
+    int totalStock;
+    int out;          
+public:
+    Equipment() : name(""), totalStock(0), out(0) {}
+    Equipment(const string& n, int stock) : name(n), totalStock(stock), out(0) {}
+    const string& getName() const { return name; }
+    int getTotal() const { return totalStock; }
+    int getOut() const { return out; }
+    int getAvailable() const { return totalStock - out; }
+    void setOut(int o) { out = o; }
+    void addOut(int q) { out += q; }
+    void removeOut(int q) { out -= q; }
+};
+class IssueEntry {
+    string student;
+    string equipment;
+    int quantity;
+    string time;
+    static string now() {
+        time_t t = std::time(nullptr);
+        char buf[32];
+        strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", localtime(&t));
+        return buf;
+    }
+public:
+    IssueEntry() : quantity(0) {}
+    IssueEntry(const string& s, const string& e, int q)
+        : student(s), equipment(e), quantity(q), time(now()) {}
+    IssueEntry(const string& s, const string& e, int q, const string& t)
+        : student(s), equipment(e), quantity(q), time(t) {}
+    const string& getStudent() const { return student; }
+    const string& getEquipment() const { return equipment; }
+    int getQuantity() const { return quantity; }
+    const string& getTime() const { return time; }
+    string toLine() const {
+        return student + "|" + equipment + "|" + to_string(quantity) + "|" + time;
+    }
+    static bool fromLine(const string& line, IssueEntry& out) {
+        vector<string> f;
+        string part;
+        stringstream ss(line);
+        while (getline(ss, part, '|')) f.push_back(part);
+        if (f.size() != 4) return false;
+        try {
+            int q = stoi(f[2]);
+            if (q <= 0) return false;
+            out = IssueEntry(f[0], f[1], q, f[3]);
+        } catch (...) {
+            return false;
+        }
+        return true;
+    }
+};
+class SportsRoom {
+    vector<Equipment> inventory;
+public:
+    static int totalOut;
+    SportsRoom() {
+        inventory.push_back(Equipment("Cricket Bat", 10));
+        inventory.push_back(Equipment("Football", 8));
+        inventory.push_back(Equipment("Basketball", 6));
+        inventory.push_back(Equipment("Volleyball", 6));
+        inventory.push_back(Equipment("Badminton Racket", 12));
+        inventory.push_back(Equipment("Tennis Racket", 5));
+        syncFromFiles();   
+    }
+    static vector<IssueEntry> readEntries(const string& file) {
+        vector<IssueEntry> list;
+        ifstream in(file);
+        if (!in) return list;                  
+        string line;
+        while (getline(in, line)) {
+            IssueEntry e;
+            if (!line.empty() && IssueEntry::fromLine(line, e)) list.push_back(e);
+        }
+        return list;
+    }
+    static void appendEntry(const string& file, const IssueEntry& e) {
+        ofstream out(file, ios::app);
+        if (!out) throw RegisterException("Unable to open " + file + " for writing.");
+        out << e.toLine() << '\n';
+        if (!out) throw RegisterException("Failed writing to " + file + ".");
+    }
+    static map<pair<string, string>, int> computePending() {
+        map<pair<string, string>, int> pending;
+        for (const auto& e : readEntries(ISSUE_FILE))
+            pending[{e.getStudent(), e.getEquipment()}] += e.getQuantity();
+        for (const auto& e : readEntries(RETURN_FILE))
+            pending[{e.getStudent(), e.getEquipment()}] -= e.getQuantity();
+        return pending;
+    }
+    void syncFromFiles() {
+        totalOut = 0;
+        for (auto& eq : inventory) eq.setOut(0);
+        for (const auto& kv : computePending()) {
+            if (kv.second <= 0) continue;
+            Equipment* eq = find(kv.first.second);
+            if (eq) {
+                eq->addOut(kv.second);
+                totalOut += kv.second;
+            }
+        }
+    }
+    Equipment* find(const string& name) {
+        for (auto& e : inventory)
+            if (equalsIgnoreCase(e.getName(), name)) return &e;
+        return nullptr;
+    }
+    static bool equalsIgnoreCase(const string& a, const string& b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i)
+            if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return false;
+        return true;
+    }
+    void issue(const string& student, const string& item, int qty) {
+        if (student.empty() || student.find('|') != string::npos)
+            throw RegisterException("Invalid student name.");
+        if (qty <= 0) throw RegisterException("Quantity must be a positive number.");
+        Equipment* eq = find(item);
+        if (!eq) throw RegisterException("Unknown equipment: " + item);
+        if (qty > eq->getAvailable())
+            throw InsufficientStockException(eq->getName(), qty, eq->getAvailable());
+        appendEntry(ISSUE_FILE, IssueEntry(student, eq->getName(), qty));
+        eq->addOut(qty);
+        totalOut += qty;
+    }
+    void giveBack(const string& student, const string& item, int qty) {
+        if (qty <= 0) throw RegisterException("Quantity must be a positive number.");
+        Equipment* eq = find(item);
+        if (!eq) throw RegisterException("Unknown equipment: " + item);
+        int pendingQty = 0;
+        for (const auto& kv : computePending())
+            if (equalsIgnoreCase(kv.first.first, student) && kv.first.second == eq->getName())
+                pendingQty = kv.second;
+        if (pendingQty <= 0)
+            throw InvalidReturnException(student + " has no pending " + eq->getName() + ".");
+        if (qty > pendingQty)
+            throw InvalidReturnException(student + " only has " + to_string(pendingQty) +
+                                         " x " + eq->getName() + " pending.");
+        appendEntry(RETURN_FILE, IssueEntry(student, eq->getName(), qty));
+        eq->removeOut(qty);
+        totalOut -= qty;
+    }
+    void showAvailability() const {
+        cout << "\n" << left << setw(20) << "Equipment" << setw(8) << "Total"
+             << setw(8) << "Out" << setw(10) << "Available" << "\n"
+             << string(46, '-') << "\n";
+        for (const auto& e : inventory)
+            cout << left << setw(20) << e.getName() << setw(8) << e.getTotal()
+                 << setw(8) << e.getOut() << setw(10) << e.getAvailable() << "\n";
+        cout << string(46, '-') << "\n"
+             << "Total items currently out: " << totalOut << "\n";
+    }
+    void showPendingReport() const {
+        auto pending = computePending();
+        cout << "\n=== Pending Returns Report ===\n"
+             << left << setw(18) << "Student" << setw(20) << "Equipment"
+             << setw(8) << "Qty" << "\n" << string(46, '-') << "\n";
+        int count = 0;
+        for (const auto& kv : pending) {
+            if (kv.second <= 0) continue;
+            cout << left << setw(18) << kv.first.first << setw(20) << kv.first.second
+                 << setw(8) << kv.second << "\n";
+            ++count;
+        }
+        if (count == 0) cout << "No pending returns. All equipment is back.\n";
+    }
+    void showLog(const string& file) const {
+        auto list = readEntries(file);
+        cout << "\n=== " << file << " (" << list.size() << " entries) ===\n";
+        for (const auto& e : list)
+            cout << e.getTime() << "  " << e.getStudent() << "  "
+                 << e.getEquipment() << "  x" << e.getQuantity() << "\n";
+    }
+    const vector<Equipment>& items() const { return inventory; }
+};
+int SportsRoom::totalOut = 0;   
+static int readInt(const string& prompt) {
+    cout << prompt;
+    string s;
+    getline(cin, s);
+    try {
+        size_t pos;
+        int v = stoi(s, &pos);
+        if (pos != s.size()) throw invalid_argument("x");
+        return v;
+    } catch (...) {
+        throw RegisterException("Please enter a valid number.");
+    }
+}
+static string readLine(const string& prompt) {
+    cout << prompt;
+    string s;
+    getline(cin, s);
+    return s;
+}
+int main() {
+    SportsRoom room;
+    int choice = -1;
+    while (choice != 0) {
+        cout << "\n===== College Sports Room Register =====\n"
+             << "1. Issue equipment\n"
+             << "2. Record return\n"
+             << "3. Equipment availability\n"
+             << "4. Pending returns report\n"
+             << "5. View issue log\n"
+             << "6. View return log\n"
+             << "0. Exit\n";
+        try {
+            choice = readInt("Choice: ");
+            switch (choice) {
+            case 1: {
+                string student = readLine("Student name: ");
+                room.showAvailability();
+                string item = readLine("Equipment name: ");
+                int qty = readInt("Quantity: ");
+                room.issue(student, item, qty);
+                cout << "Issued successfully. Items out now: " << SportsRoom::totalOut << "\n";
+                break;
+            }
+            case 2: {
+                string student = readLine("Student name: ");
+                string item = readLine("Equipment name: ");
+                int qty = readInt("Quantity returned: ");
+                room.giveBack(student, item, qty);
+                cout << "Return recorded. Items out now: " << SportsRoom::totalOut << "\n";
+                break;
+            }
+            case 3: room.showAvailability(); break;
+            case 4: room.showPendingReport(); break;
+            case 5: room.showLog(ISSUE_FILE); break;
+            case 6: room.showLog(RETURN_FILE); break;
+            case 0: cout << "Goodbye!\n"; break;
+            default: cout << "Invalid choice.\n";
+            }
+        } catch (const InsufficientStockException& e) {
+            cout << "[Stock Error] " << e.what() << "\n";
+        } catch (const InvalidReturnException& e) {
+            cout << "[Return Error] " << e.what() << "\n";
+        } catch (const RegisterException& e) {
+            cout << "[Error] " << e.what() << "\n";
+        }
+        if (!cin) break;   
+    }
+    return 0;
+}
